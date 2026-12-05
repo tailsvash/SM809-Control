@@ -6,7 +6,7 @@ Open-source control app for the **SOLAKAKA SM809 Pro** mouse. It replaces the on
 
 ![Status page](docs/screenshots/status.png)
 
-## Features (v0.2.1)
+## Features (v0.2.2)
 
 - **Status**: connection, battery, current DPI stage, polling rate, lighting mode and sensor, read live from the mouse.
 - **DPI**: 1 to 8 stages, the DPI of each stage (100 to 24000 in steps of 100) and each stage's color.
@@ -49,7 +49,7 @@ The rule covers only the two supported dongle IDs (`04F3:809F` and `04F3:026F`, 
 | USB ID | Status |
 |---|---|
 | `04F3:809F` | Tested by the author on a real SM809 Pro. |
-| `04F3:026F` | Reported by another owner (shows up as "2.4G_Wireless_mouse" on Linux). **Not tested by the author**, so the app checks it first, see below. |
+| `04F3:026F` | Reported by another owner (shows up as "2.4G_Wireless_mouse" on Linux). **Not tested by the author**, so the app checks it first, see below. **Buttons, Factory Reset and applying whole profiles are switched off** for this ID (see below). DPI and lighting are on, and checked after Apply. |
 
 To see your dongle's ID: on Linux run `lsusb | grep 04f3`; on Windows open Device Manager, open the dongle's Properties, Details tab, Hardware Ids.
 
@@ -62,9 +62,21 @@ The app never writes to a dongle it hasn't verified. For `026F`, before anything
 
 If anything differs, the Status page says **"This mouse isn't supported yet"**, every Apply button stays off, and nothing is written. If both checks pass, the Status page shows the detected USB ID and the settings turn on. If the mouse is asleep, move it and press Refresh. This check is in the code at `src/gate.rs`, with tests.
 
+### Why buttons are off for `026F`
+
+The `026F` dongle appears to belong to a different hardware generation of the mouse than the tested `809F`: public notes say it has 16 button slots, while the app writes 18. Writing an 18-slot map to a 16-slot mouse could scramble its buttons, so for any ID other than `809F` the Buttons page, Factory Reset and "Apply to mouse" on Profiles are off, with a note on screen. If a button ever gets stuck on the wrong action, use the official SOLAKAKA web driver to restore it. The proper 16-slot support will only be added after it is confirmed against a real `026F` mouse.
+
+### Apply now checks the result
+
+The mouse's "got it" answer is not a reliable sign that a change worked, so the app no longer trusts it. After Apply it reads the mouse's status back:
+
+- **Lighting effect, DPI stage and polling rate** can be read back. If the mouse still shows the old value, the app says **"Sent, but the mouse didn't change"**. If it changed, it says so. If the value was already the same before, the check can't prove anything and it says "not confirmed".
+- **DPI values, DPI colors, lighting color and buttons** can't be read back from the mouse. The app says **"Sent, not confirmed"** for those.
+- If the mouse looks asleep, its answer can't be trusted, so the app says that instead.
+
 ### Something not working? Send a diagnostic
 
-Run the app once from a terminal with `--dump`. It only reads, it never changes a setting, and it prints the dongle's ID, its USB interfaces, the raw report list and the status answer so the author can see what is different:
+Run the app once from a terminal with `--dump`. It only reads, it never changes a setting, and it prints the dongle's ID, USB product name and version (bcdDevice), each USB interface once, its raw report list, a raw read of reports 5 and 6 (the same read requests the app makes; it never touches the other reports), and the status answer, so the author can see what is different:
 
 - Linux: `"./SM809 Control" --dump` (add a file name to also save it: `"./SM809 Control" --dump dump.txt`)
 - Windows: `SM809-Control.exe --dump` saves `SM809-dump.txt` in the folder your terminal is in.

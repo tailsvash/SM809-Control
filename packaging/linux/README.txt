@@ -1,4 +1,4 @@
-SM809 Control  -  v0.2.1 (Linux)
+SM809 Control  -  v0.2.2 (Linux)
 ================================
 
 A small settings app for the SOLAKAKA SM809 Pro mouse. It replaces the
@@ -28,6 +28,16 @@ If your dongle is 026F, the app first checks that it behaves exactly like
 an SM809 Pro and does a read-only status read. Until that passes, every
 Apply button stays off and nothing is written. If it can't verify the
 mouse, the Status page says "This mouse isn't supported yet".
+
+For 026F, the Buttons page, Factory Reset and "Apply to mouse" (Profiles)
+are switched off, because that model's button format isn't confirmed yet.
+DPI and lighting still work and are checked after Apply. If a button is
+ever on the wrong action, use the official SOLAKAKA web driver to restore it.
+
+After Apply the app reads the mouse back where it can. It says "Sent, but
+the mouse didn't change" if the mouse still shows the old lighting effect
+or DPI stage, and "Sent, not confirmed" for things the mouse can't report
+back (DPI values, colors, buttons).
 
 DESKTOP ICON (optional)
 Open "SM809 Control.desktop" in a text editor. Replace

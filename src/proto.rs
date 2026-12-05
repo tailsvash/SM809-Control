@@ -360,6 +360,70 @@ pub fn status_is_sane(s: &Status) -> Result<(), String> {
     Ok(())
 }
 
+/// Does this USB ID get button writes? Only the tested 809F family does. The 026F
+/// family has 16 button slots, not 18, and its button format is not confirmed yet,
+/// so Buttons and Factory Reset stay off for it.
+pub fn buttons_allowed_for(pid: u16) -> bool {
+    pid == PID_DONGLE
+}
+
+/// What a write should have changed in the status the mouse reports back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Expect {
+    pub light_mode: Option<u8>,
+    pub dpi_stage: Option<u8>,
+    pub rate: Option<u8>,
+}
+
+impl Expect {
+    pub fn is_empty(&self) -> bool {
+        self.light_mode.is_none() && self.dpi_stage.is_none() && self.rate.is_none()
+    }
+}
+
+/// Result of comparing the status read back after a write with what we expected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Judgement {
+    /// Everything we expected shows up, and at least one value really changed.
+    Confirmed(String),
+    /// The values match, but they already matched before the write, so the write
+    /// can't be told apart from "nothing happened".
+    Unproven(String),
+    /// The mouse still reports something different.
+    Differs(String),
+}
+
+/// Compare the status after a write (`after`) with what was expected. `before` is the
+/// status read just before the write, if that read worked.
+pub fn judge(exp: &Expect, before: Option<&Status>, after: &Status) -> Judgement {
+    let mut wrong: Vec<String> = Vec::new();
+    let mut proven: Vec<&str> = Vec::new();
+    let mut matched: Vec<&str> = Vec::new();
+    let mut check = |name: &'static str, want: Option<u8>, got: u8, was: Option<u8>, show: &dyn Fn(u8) -> String| {
+        if let Some(w) = want {
+            if got != w {
+                wrong.push(format!("{name} is {} but should be {}", show(got), show(w)));
+            } else {
+                matched.push(name);
+                if was.map(|b| b != w).unwrap_or(false) {
+                    proven.push(name);
+                }
+            }
+        }
+    };
+    check("lighting effect", exp.light_mode, after.light_mode, before.map(|b| b.light_mode), &|v| light_mode_name(v).replace(" (factory)", ""));
+    check("DPI stage", exp.dpi_stage, after.dpi_stage, before.map(|b| b.dpi_stage), &|v| format!("stage {}", v as u32 + 1));
+    check("polling rate", exp.rate, after.rate, before.map(|b| b.rate), &|v| rate_hz(v).map(|h| format!("{h} Hz")).unwrap_or(format!("code {v}")));
+    if !wrong.is_empty() {
+        return Judgement::Differs(wrong.join("; "));
+    }
+    if !proven.is_empty() {
+        Judgement::Confirmed(proven.join(", "))
+    } else {
+        Judgement::Unproven(matched.join(", "))
+    }
+}
+
 pub fn sensor_name(s: u8) -> String {
     match s {
         0x11 => "PixArt 3311".into(),
@@ -385,6 +449,51 @@ mod tests {
         let mut s = base; s.light_mode = 9; assert!(status_is_sane(&s).is_err());
         let mut s = base; s.sensor = 0x20; assert!(status_is_sane(&s).is_err());
         let mut s = base; s.dpi_stage = 8; assert!(status_is_sane(&s).is_err());
+    }
+
+    fn st(mode: u8, stage: u8, rate: u8) -> Status {
+        Status { link: 1, dpi_stage: stage, rate, battery: 80, battery_status: 0, light_mode: mode, max_rate: 1, sensor: 0x11 }
+    }
+
+    #[test]
+    fn readback_confirms_a_real_change() {
+        let exp = Expect { light_mode: Some(3), ..Default::default() };
+        let j = judge(&exp, Some(&st(5, 0, 1)), &st(3, 0, 1));
+        assert_eq!(j, Judgement::Confirmed("lighting effect".into()));
+    }
+
+    #[test]
+    fn readback_flags_a_write_that_did_not_take() {
+        let exp = Expect { light_mode: Some(3), ..Default::default() };
+        match judge(&exp, Some(&st(5, 0, 1)), &st(5, 0, 1)) {
+            Judgement::Differs(m) => assert!(m.contains("lighting effect"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn readback_does_not_claim_proof_when_nothing_could_change() {
+        // mode already was 3 before: a match proves nothing
+        let exp = Expect { light_mode: Some(3), ..Default::default() };
+        assert!(matches!(judge(&exp, Some(&st(3, 0, 1)), &st(3, 0, 1)), Judgement::Unproven(_)));
+        // no "before" reading: also not proof
+        assert!(matches!(judge(&exp, None, &st(3, 0, 1)), Judgement::Unproven(_)));
+    }
+
+    #[test]
+    fn readback_checks_stage_and_rate_too() {
+        let exp = Expect { dpi_stage: Some(0), rate: Some(2), ..Default::default() };
+        assert!(matches!(judge(&exp, Some(&st(5, 2, 1)), &st(5, 0, 2)), Judgement::Confirmed(_)));
+        assert!(matches!(judge(&exp, Some(&st(5, 2, 1)), &st(5, 2, 2)), Judgement::Differs(_)));
+        assert!(matches!(judge(&exp, Some(&st(5, 2, 1)), &st(5, 0, 1)), Judgement::Differs(_)));
+        assert!(Expect::default().is_empty());
+    }
+
+    #[test]
+    fn only_the_tested_dongle_gets_button_writes() {
+        assert!(buttons_allowed_for(0x809F));
+        assert!(!buttons_allowed_for(0x026F));
+        assert!(!buttons_allowed_for(0x0000));
     }
 
     #[test]

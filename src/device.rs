@@ -33,9 +33,24 @@ pub struct Detected {
 }
 
 impl Detected {
+    pub fn buttons_allowed(&self) -> bool {
+        proto::buttons_allowed_for(self.pid)
+    }
+
     pub fn id_text(&self) -> String {
         format!("{:04X}:{:04X}", proto::VID, self.pid)
     }
+}
+
+/// How sure we are that a write reached the mouse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verify {
+    /// The status read back shows the change (note says what).
+    Confirmed(String),
+    /// Sent fine, but the mouse can't report this back (or the readback proves nothing).
+    Unconfirmed(String),
+    /// Sent, but the status read back still shows the old value.
+    Mismatch(String),
 }
 
 pub enum Reply {
@@ -45,7 +60,7 @@ pub enum Reply {
         unsupported: bool,
         result: Result<Status, String>,
     },
-    Done { what: String, result: Result<(), String> },
+    Done { what: String, result: Result<Verify, String> },
 }
 
 pub struct Worker {
@@ -93,6 +108,8 @@ fn read_descriptor(dev: &HidDevice) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+
+pub const BUTTONS_OFF: &str = "Button remapping isn't confirmed for this mouse model yet, so it's off to keep your buttons safe. Use the official SOLAKAKA web driver to restore buttons.";
 
 fn refusal(why: &str) -> String {
     format!("This mouse isn't supported yet. Nothing was written to it. (It differs from the SM809 Pro: {why}.)")
@@ -217,11 +234,14 @@ struct Conn {
     unsupported: bool,
     /// writes are allowed: always for 809F, only after descriptor match + sane status for others
     unlocked: bool,
+    /// true while every command sent in the current request got the "01" answer on report 6.
+    /// This is only a hint: it is never used as proof that the mouse applied a change.
+    ack_seen: bool,
 }
 
 impl Conn {
     fn new() -> Self {
-        Self { api: None, feat: None, input: None, seq: 30, detected: None, unsupported: false, unlocked: false }
+        Self { api: None, feat: None, input: None, seq: 30, detected: None, unsupported: false, unlocked: false, ack_seen: true }
     }
 
     fn next_seq(&mut self) -> u8 {
@@ -321,7 +341,9 @@ impl Conn {
         Err("The mouse did not answer the status request. Is it awake? Move it and try again.".into())
     }
 
-    /// Send one command and wait for the "got it" answer, up to 3 tries.
+    /// Send one command. The "01" answer on report 6 is only a hint (it is not a reliable
+    /// success signal), so a missing answer re-sends up to 3 times but is never an error
+    /// by itself; real success is judged by reading the status back (see `verify`).
     fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
         self.open()?;
         // Last line of defence: never write unless the mouse is verified.
@@ -330,7 +352,9 @@ impl Conn {
         }
         let report = proto::build_report(&payload);
         let feat = self.feat.as_ref().unwrap();
-        let mut last_err = String::from("The mouse did not confirm the change.");
+        let mut last_err = String::new();
+        let mut sent_ok = false;
+        let mut seen = false;
         for attempt in 0..3u64 {
             if attempt > 0 {
                 thread::sleep(Duration::from_millis(100 + attempt * 50));
@@ -339,16 +363,20 @@ impl Conn {
                 last_err = format!("Sending failed: {e}");
                 continue;
             }
+            sent_ok = true;
             thread::sleep(Duration::from_millis(60));
             let mut ack = [0u8; proto::FEATURE_LEN];
             ack[0] = 6;
-            match feat.get_feature_report(&mut ack) {
-                Ok(_) if ack[1] == 1 => return Ok(()),
-                Ok(_) => last_err = "The mouse said the change failed.".into(),
-                Err(e) => last_err = format!("No answer from the mouse: {e}"),
+            if feat.get_feature_report(&mut ack).is_ok() && ack[1] == 1 {
+                seen = true;
+                break;
             }
         }
-        Err(last_err)
+        if !sent_ok {
+            return Err(if last_err.is_empty() { "The command could not be sent.".into() } else { last_err });
+        }
+        self.ack_seen &= seen;
+        Ok(())
     }
 
     fn set_lighting(&mut self, l: &Lighting) -> Result<(), String> {
@@ -369,7 +397,14 @@ impl Conn {
         self.send(proto::dpi_payload(s, 18, current, d))
     }
 
+    fn buttons_ok(&self) -> bool {
+        self.detected.as_ref().map(|d| d.buttons_allowed()).unwrap_or(false)
+    }
+
     fn set_buttons(&mut self, map: &[Code; 18]) -> Result<(), String> {
+        if !self.buttons_ok() {
+            return Err(BUTTONS_OFF.into());
+        }
         // Safety net: left click must stay left click, and no rapid fire
         // except the factory's own button 10 setting.
         if map[proto::LEFT_CLICK_BUTTON] != proto::FACTORY_BUTTONS[proto::LEFT_CLICK_BUTTON] {
@@ -388,19 +423,87 @@ impl Conn {
         self.send(p2)
     }
 
-    fn handle(&mut self, req: Request) -> Reply {
-        let out = match req {
-            Request::ReadStatus => {
-                let r = self.read_status();
-                if r.is_err() {
-                    self.close();
+    /// Read the status again after a write, a few times, until `exp` shows up.
+    fn verify(&mut self, exp: &proto::Expect, before: Option<Status>, unverifiable: &str) -> Verify {
+        let ack_note = if self.ack_seen { "" } else { " The mouse also gave no acknowledgement." };
+        if exp.is_empty() {
+            return Verify::Unconfirmed(format!("{unverifiable}{ack_note}"));
+        }
+        let mut last: Option<Status> = None;
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(300));
+            if let Ok(s) = self.read_status_raw() {
+                if s.link == 0 {
+                    return Verify::Unconfirmed(format!("The mouse looks asleep, so its answer can't be trusted. Move it and press Refresh.{ack_note}"));
                 }
-                return Reply::Status { detected: self.detected.clone(), unsupported: self.unsupported, result: r };
+                let j = proto::judge(exp, before.as_ref(), &s);
+                if !matches!(j, proto::Judgement::Differs(_)) {
+                    return finish(j, unverifiable, ack_note);
+                }
+                last = Some(s);
             }
-            Request::SetLighting(l) => ("Lighting", self.set_lighting(&l)),
-            Request::SetDpiColors(d) => ("DPI colors", self.set_dpi_colors(&d)),
-            Request::SetDpiValues(d, cur) => ("DPI values", self.set_dpi_values(&d, cur)),
-            Request::SetButtons(m) => ("Buttons", self.set_buttons(&m)),
+        }
+        match last {
+            Some(s) => match proto::judge(exp, before.as_ref(), &s) {
+                proto::Judgement::Differs(m) => Verify::Mismatch(m),
+                j => finish(j, unverifiable, ack_note),
+            },
+            None => Verify::Unconfirmed(format!("Couldn't read the status back to check.{ack_note}")),
+        }
+    }
+
+    fn handle(&mut self, req: Request) -> Reply {
+        if let Request::ReadStatus = req {
+            let r = self.read_status();
+            if r.is_err() {
+                self.close();
+            }
+            return Reply::Status { detected: self.detected.clone(), unsupported: self.unsupported, result: r };
+        }
+        let (what, expect, unverifiable) = match &req {
+            Request::SetLighting(l) => (
+                "Lighting",
+                proto::Expect { light_mode: Some(l.mode), ..Default::default() },
+                if l.mode == proto::LIGHT_SOLID { "The color can't be read back." } else { "" },
+            ),
+            Request::SetDpiColors(_) => ("DPI colors", proto::Expect::default(), "The mouse can't report its DPI colors back."),
+            Request::SetDpiValues(d, cur) => (
+                "DPI values",
+                proto::Expect { dpi_stage: Some((*cur).min(d.stages.clamp(1, 8) - 1)), ..Default::default() },
+                "The mouse can't report its DPI values back (only which stage is active).",
+            ),
+            Request::SetButtons(_) => ("Buttons", proto::Expect::default(), "The mouse can't report its button map back."),
+            Request::ApplyAll { .. } => (
+                "All settings",
+                proto::Expect { light_mode: None, dpi_stage: None, rate: None },
+                "",
+            ),
+            Request::ReadStatus => unreachable!(),
+        };
+        let mut expect = expect;
+        let mut unverifiable = unverifiable.to_string();
+        if let Request::ApplyAll { lighting, dpi, .. } = &req {
+            // Buttons are never written to an unconfirmed model, and never partially:
+            // refuse the whole request before anything is sent.
+            if !self.buttons_ok() {
+                return Reply::Done { what: what.to_string(), result: Err(BUTTONS_OFF.into()) };
+            }
+            expect = proto::Expect { light_mode: Some(lighting.mode), dpi_stage: Some(0.min(dpi.stages.clamp(1, 8) - 1)), rate: None };
+            unverifiable = "DPI values, DPI colors and buttons can't be read back.".into();
+        }
+        if let Request::SetButtons(_) = &req {
+            if !self.buttons_ok() {
+                return Reply::Done { what: what.to_string(), result: Err(BUTTONS_OFF.into()) };
+            }
+        }
+        // status just before the write, so the readback can tell "changed" from "was already that"
+        let before = if expect.is_empty() { None } else { self.read_status_raw().ok() };
+        self.ack_seen = true;
+        let res = match req {
+            Request::SetLighting(l) => self.set_lighting(&l),
+            Request::SetDpiColors(d) => self.set_dpi_colors(&d),
+            Request::SetDpiValues(d, cur) => self.set_dpi_values(&d, cur),
+            Request::SetButtons(m) => self.set_buttons(&m),
             Request::ApplyAll { lighting, dpi, buttons } => {
                 let mut r = self.set_lighting(&lighting);
                 if r.is_ok() {
@@ -415,13 +518,47 @@ impl Conn {
                     thread::sleep(Duration::from_millis(200));
                     r = self.set_buttons(&buttons);
                 }
-                ("All settings", r)
+                r
             }
+            Request::ReadStatus => unreachable!(),
         };
-        if out.1.is_err() {
-            self.close();
+        match res {
+            Err(e) => {
+                self.close();
+                Reply::Done { what: what.to_string(), result: Err(e) }
+            }
+            Ok(()) => {
+                let v = self.verify(&expect, before, &unverifiable);
+                Reply::Done { what: what.to_string(), result: Ok(v) }
+            }
         }
-        Reply::Done { what: out.0.to_string(), result: out.1 }
+    }
+}
+
+/// Turn a judgement into the user-facing outcome. A match only counts as "confirmed"
+/// when something really changed; `unverifiable` lists parts that can't be read back.
+fn finish(j: proto::Judgement, unverifiable: &str, ack_note: &str) -> Verify {
+    match j {
+        proto::Judgement::Confirmed(what) => {
+            if unverifiable.is_empty() || unverifiable.starts_with("The color") {
+                let extra = if unverifiable.is_empty() { String::new() } else { format!(" {unverifiable}") };
+                Verify::Confirmed(format!("The mouse now reports the new {what}.{extra}"))
+            } else {
+                Verify::Unconfirmed(format!("The mouse now reports the new {what}, but {}", lower_first(unverifiable)))
+            }
+        }
+        proto::Judgement::Unproven(what) => Verify::Unconfirmed(format!(
+            "The {what} already showed this before, so the readback can't prove the write. {unverifiable}{ack_note}"
+        )),
+        proto::Judgement::Differs(m) => Verify::Mismatch(m),
+    }
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+        None => String::new(),
     }
 }
 
@@ -445,6 +582,8 @@ pub fn dump() -> String {
     let _ = api.refresh_devices();
     let mut other: Vec<u16> = Vec::new();
     let mut n = 0;
+    // One entry per device path (Linux lists a path once per usage page).
+    let mut entries: Vec<(std::ffi::CString, EntryInfo)> = Vec::new();
     for d in api.device_list() {
         if d.vendor_id() != proto::VID {
             continue;
@@ -455,17 +594,58 @@ pub fn dump() -> String {
             }
             continue;
         }
+        let usage = (d.usage_page(), d.usage());
+        if let Some((_, e)) = entries.iter_mut().find(|(p, _)| p.as_c_str() == d.path()) {
+            if !e.usages.contains(&usage) {
+                e.usages.push(usage);
+            }
+            continue;
+        }
+        entries.push((
+            d.path().to_owned(),
+            EntryInfo {
+                pid: d.product_id(),
+                product: d.product_string().unwrap_or("?").to_string(),
+                manufacturer: d.manufacturer_string().unwrap_or("?").to_string(),
+                bcd: d.release_number(),
+                interface: d.interface_number(),
+                usages: vec![usage],
+            },
+        ));
+    }
+    for (path, e) in &entries {
         n += 1;
         let _ = writeln!(out, "\n== Device {n} ==");
-        let _ = writeln!(out, "ID: {:04X}:{:04X}", d.vendor_id(), d.product_id());
-        let _ = writeln!(out, "Name: {}", d.product_string().unwrap_or("?"));
-        let _ = writeln!(out, "Interface: {}", d.interface_number());
-        let _ = writeln!(out, "Usage page/usage: 0x{:04X}/0x{:04X}", d.usage_page(), d.usage());
-        let _ = writeln!(out, "Path: {}", d.path().to_string_lossy());
-        match api.open_path(d.path()) {
+        let _ = writeln!(out, "ID: {:04X}:{:04X}", proto::VID, e.pid);
+        let _ = writeln!(out, "USB product name: {}", e.product);
+        let _ = writeln!(out, "USB manufacturer: {}", e.manufacturer);
+        let _ = writeln!(out, "USB version (bcdDevice): 0x{:04X}", e.bcd);
+        let _ = writeln!(out, "Interface: {}", e.interface);
+        let usages: Vec<String> = e.usages.iter().map(|(p, u)| format!("0x{p:04X}/0x{u:04X}")).collect();
+        let _ = writeln!(out, "Usage page/usage: {}", usages.join(", "));
+        let _ = writeln!(out, "Path: {}", path.to_string_lossy());
+        match api.open_path(path) {
             Ok(dev) => match read_descriptor(&dev) {
                 Ok(desc) => {
                     let _ = writeln!(out, "Report descriptor ({} bytes):\n{}Reports:\n{}", desc.len(), gate::hex_dump(&desc), gate::summary(&desc));
+                    // Raw reads of feature reports 5 and 6, only where this interface declares them.
+                    // These are read requests (the same ones the app makes). Never 0xBC-0xBF.
+                    let reports = gate::parse(&desc);
+                    for id in [5u8, 6u8] {
+                        if reports.iter().any(|r| r.kind == gate::Kind::Feature && r.id == id) {
+                            let mut b = [0u8; proto::FEATURE_LEN];
+                            b[0] = id;
+                            match dev.get_feature_report(&mut b) {
+                                Ok(len) => {
+                                    let len = len.clamp(1, b.len());
+                                    let _ = writeln!(out, "Raw read of feature report {id} ({len} bytes): {}", hex_line(&b[..len]));
+                                }
+                                Err(e) => {
+                                    let _ = writeln!(out, "Raw read of feature report {id}: failed ({e})");
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     let _ = writeln!(out, "Report descriptor: {e}");
@@ -499,4 +679,72 @@ pub fn dump() -> String {
     }
     let _ = writeln!(out, "\nNothing was written to the mouse.");
     out
+}
+
+struct EntryInfo {
+    pid: u16,
+    product: String,
+    manufacturer: String,
+    bcd: u16,
+    interface: i32,
+    usages: Vec<(u16, u16)>,
+}
+
+fn hex_line(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{Code, FACTORY_BUTTONS};
+
+    fn conn_for(pid: u16) -> Conn {
+        let mut c = Conn::new();
+        c.detected = Some(Detected { pid, product: "x".into(), known: pid == proto::PID_DONGLE, verified: true });
+        c.unlocked = true;
+        c
+    }
+
+    #[test]
+    fn button_writes_are_refused_for_the_026f_before_anything_is_sent() {
+        let mut c = conn_for(proto::PID_DONGLE_ALT);
+        let map: [Code; 18] = FACTORY_BUTTONS;
+        let e = c.set_buttons(&map).unwrap_err();
+        assert!(e.contains("isn't confirmed"), "{e}");
+        // nothing was opened or sent: the sequence counter never moved
+        assert_eq!(c.seq, 30);
+        assert!(c.feat.is_none());
+    }
+
+    #[test]
+    fn factory_reset_and_profile_apply_are_refused_for_the_026f_as_a_whole() {
+        let mut c = conn_for(proto::PID_DONGLE_ALT);
+        let r = c.handle(Request::ApplyAll { lighting: Lighting::default(), dpi: Dpi::default(), buttons: Box::new(FACTORY_BUTTONS) });
+        match r {
+            Reply::Done { result: Err(e), .. } => assert!(e.contains("isn't confirmed"), "{e}"),
+            _ => panic!("ApplyAll must be refused"),
+        }
+        assert_eq!(c.seq, 30);
+        let r = c.handle(Request::SetButtons(Box::new(FACTORY_BUTTONS)));
+        assert!(matches!(r, Reply::Done { result: Err(_), .. }));
+    }
+
+    #[test]
+    fn the_tested_dongle_keeps_button_access() {
+        let c = conn_for(proto::PID_DONGLE);
+        assert!(c.buttons_ok());
+        assert!(!conn_for(proto::PID_DONGLE_ALT).buttons_ok());
+        assert!(!Conn::new().buttons_ok());
+    }
+
+    #[test]
+    fn outcome_wording_only_says_confirmed_when_something_really_changed() {
+        use proto::Judgement as J;
+        assert!(matches!(finish(J::Confirmed("lighting effect".into()), "", ""), Verify::Confirmed(_)));
+        assert!(matches!(finish(J::Confirmed("lighting effect".into()), "The color can't be read back.", ""), Verify::Confirmed(_)));
+        assert!(matches!(finish(J::Confirmed("DPI stage".into()), "The mouse can't report its DPI values back.", ""), Verify::Unconfirmed(_)));
+        assert!(matches!(finish(J::Unproven("lighting effect".into()), "", ""), Verify::Unconfirmed(_)));
+        assert!(matches!(finish(J::Differs("x".into()), "", ""), Verify::Mismatch(_)));
+    }
 }

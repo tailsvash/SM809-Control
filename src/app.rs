@@ -1,5 +1,5 @@
 use crate::bg::Background;
-use crate::device::{Reply, Request, Worker};
+use crate::device::{Reply, Request, Verify, Worker};
 use crate::proto::{self, Code, Dpi, Lighting, Status};
 use crate::store::{self, MouseSetup, Settings};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions};
@@ -36,6 +36,13 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Ok,
+    Warn,
+    Bad,
+}
+
 /// A write that is in flight: what the mouse will hold if it succeeds.
 struct Pending {
     after: MouseSetup,
@@ -60,7 +67,7 @@ pub struct App {
     /// the safety gate refused this mouse
     unsupported: bool,
     status_at: Option<Instant>,
-    toast: Option<(String, bool, Instant)>,
+    toast: Option<(String, Tone, Instant)>,
     // editors
     light_edit: Lighting,
     dpi_edit: Dpi,
@@ -149,7 +156,27 @@ impl App {
     }
 
     fn toast(&mut self, msg: impl Into<String>, ok: bool) {
-        self.toast = Some((msg.into(), ok, Instant::now()));
+        self.toast = Some((msg.into(), if ok { Tone::Ok } else { Tone::Bad }, Instant::now()));
+    }
+
+    fn toast_tone(&mut self, msg: impl Into<String>, tone: Tone) {
+        self.toast = Some((msg.into(), tone, Instant::now()));
+    }
+
+    /// Button writes (Buttons page, Factory Reset, applying a profile) are only for the
+    /// tested 809F dongle. Other models stay off until their button format is confirmed.
+    fn buttons_allowed(&self) -> bool {
+        self.detected.as_ref().map(|d| d.buttons_allowed()).unwrap_or(true)
+    }
+
+    fn can_write_buttons(&self) -> bool {
+        self.can_write() && self.buttons_allowed()
+    }
+
+    fn buttons_off_note(&self, ui: &mut egui::Ui) {
+        if !self.buttons_allowed() {
+            ui.label(RichText::new(crate::device::BUTTONS_OFF).color(WARN));
+        }
     }
 
     fn refresh_status(&mut self) {
@@ -179,6 +206,10 @@ impl App {
         if !self.can_write() {
             return;
         }
+        if matches!(req, Request::SetButtons(_) | Request::ApplyAll { .. }) && !self.buttons_allowed() {
+            self.toast_tone(crate::device::BUTTONS_OFF, Tone::Warn);
+            return;
+        }
         self.busy = true;
         self.pending = Some(Pending { after, all_groups });
         self.worker.send(req);
@@ -206,15 +237,26 @@ impl App {
                 Reply::Done { what, result } => {
                     let p = self.pending.take();
                     match result {
-                        Ok(()) => {
-                            if let Some(p) = p {
-                                self.settings.on_mouse = p.after;
-                                if p.all_groups {
-                                    self.settings.mouse_known = true;
+                        Ok(v) => {
+                            // A readback that still shows the old value means the write did not take:
+                            // don't pretend the app's saved copy matches the mouse.
+                            if !matches!(v, Verify::Mismatch(_)) {
+                                if let Some(p) = p {
+                                    self.settings.on_mouse = p.after;
+                                    if p.all_groups {
+                                        self.settings.mouse_known = true;
+                                    }
+                                    self.save();
                                 }
-                                self.save();
                             }
-                            self.toast(format!("{what}: saved to the mouse (done)"), true);
+                            match v {
+                                Verify::Confirmed(n) => self.toast_tone(format!("{what}: sent and confirmed. {n}"), Tone::Ok),
+                                Verify::Unconfirmed(n) => self.toast_tone(format!("{what}: Sent, not confirmed. {n}"), Tone::Warn),
+                                Verify::Mismatch(n) => self.toast_tone(
+                                    format!("{what}: Sent, but the mouse didn't change ({n}). Try again, or press Refresh."),
+                                    Tone::Bad,
+                                ),
+                            }
                             // read the status back so the Status page is fresh
                             self.busy = true;
                             self.worker.send(Request::ReadStatus);
@@ -386,7 +428,7 @@ impl eframe::App for App {
                         );
                     } else if let Some((m, ok, t)) = &self.toast {
                         if t.elapsed() < Duration::from_secs(12) {
-                            ui.label(RichText::new(m).color(if *ok { OK } else { BAD }));
+                            ui.label(RichText::new(m).color(match ok { Tone::Ok => OK, Tone::Warn => WARN, Tone::Bad => BAD }));
                         }
                     } else {
                         ui.label(RichText::new("Change a setting, press Apply, then close the app. Nothing runs in the background.").color(MUTED).small());
@@ -658,6 +700,13 @@ impl App {
         ui.heading("Buttons");
         ui.label(RichText::new("Each Apply rewrites all 18 buttons at once. Not sure which button is which? Change one, press it, then put it back.").color(MUTED));
         ui.add_space(6.0);
+        if !self.buttons_allowed() {
+            card(ui, |ui| {
+                ui.label(RichText::new("Buttons are off for this mouse").strong().color(WARN));
+                ui.label(crate::device::BUTTONS_OFF);
+            });
+            ui.add_space(6.0);
+        }
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Main clicks").strong());
@@ -709,7 +758,7 @@ impl App {
         let changed = saved != self.buttons_edit;
         let main_changed = proto::MAIN_CLICK_BUTTONS.iter().any(|&i| saved[i] != self.buttons_edit[i]);
         ui.horizontal(|ui| {
-            let allowed = self.can_write() && changed && (!main_changed || self.backup_mouse_ok);
+            let allowed = self.can_write_buttons() && changed && (!main_changed || self.backup_mouse_ok);
             if ui.add_enabled(allowed, primary("Apply buttons")).clicked() {
                 let mut after = self.settings.on_mouse.clone();
                 after.buttons = self.buttons_edit;
@@ -776,6 +825,7 @@ impl App {
     fn page_profiles(&mut self, ui: &mut egui::Ui) {
         ui.heading("Profiles");
         ui.label(RichText::new("Save your whole setup (lighting, DPI, colors, buttons) and put it back any time. Profiles can be shared with friends as .json files.").color(MUTED));
+        self.buttons_off_note(ui);
         ui.add_space(6.0);
         card(ui, |ui| {
             ui.label(RichText::new("Save what's on the mouse now").strong());
@@ -826,7 +876,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&name).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(self.can_write(), primary("Apply to mouse")).clicked() {
+                        if ui.add_enabled(self.can_write_buttons(), primary("Apply to mouse")).clicked() {
                             match store::load_profile(&name) {
                                 Ok(p) => self.confirm = Some(Confirm::ApplyProfile(name.clone(), p.setup)),
                                 Err(e) => self.toast(e, false),
@@ -851,10 +901,11 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("Factory Reset").strong().color(WARN));
             ui.label("Writes the factory setup to the mouse: Colorful breath lighting, factory DPI (1200 / 1600 / 2400 / 3200 / 6400 / 16000), factory stage colors and the factory button map. Anything custom on the mouse is replaced.");
-            if ui.add_enabled(self.can_write(), egui::Button::new(RichText::new("Factory Reset…").strong()).fill(Color32::from_rgb(110, 60, 20))).clicked() {
+            if ui.add_enabled(self.can_write_buttons(), egui::Button::new(RichText::new("Factory Reset…").strong()).fill(Color32::from_rgb(110, 60, 20))).clicked() {
                 self.confirm = Some(Confirm::FactoryReset);
             }
             self.write_blocked_note(ui);
+            self.buttons_off_note(ui);
         });
     }
 
