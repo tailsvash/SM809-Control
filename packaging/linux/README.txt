@@ -1,4 +1,4 @@
-SM809 Control  -  v0.2.0 (Linux)
+SM809 Control  -  v0.2.1 (Linux)
 ================================
 
 A small settings app for the SOLAKAKA SM809 Pro mouse. It replaces the
@@ -20,8 +20,14 @@ sudo cp "/path/to/SM809 Control/70-sm809.rules" /etc/udev/rules.d/ && sudo udeva
 3. Unplug the 2.4G dongle and plug it back in.
 4. Run the "SM809 Control" file in this folder.
 
-That rule only covers this mouse (USB ID 04F3:809F). It does not give
-the app access to any other device.
+That rule only covers two USB IDs: 04F3:809F (tested) and 04F3:026F
+(reported by another owner, not tested by the author). It does not give
+the app access to any other device. Check yours with: lsusb | grep 04f3
+
+If your dongle is 026F, the app first checks that it behaves exactly like
+an SM809 Pro and does a read-only status read. Until that passes, every
+Apply button stays off and nothing is written. If it can't verify the
+mouse, the Status page says "This mouse isn't supported yet".
 
 DESKTOP ICON (optional)
 Open "SM809 Control.desktop" in a text editor. Replace
@@ -46,7 +52,7 @@ GOOD TO KNOW
   Proton or Wine. No rapid-fire, ever.
 - Left click is always locked. Right and middle click need an unlock, and
   the app asks you to plug in a backup mouse first.
-- It only talks to the SM809 2.4G dongle (04F3:809F).
+- It only talks to the SM809 2.4G dongle (04F3:809F, or 04F3:026F after the safety check).
 - Not in this version yet: polling rate, sleep timer, sensor options,
   macros, scripts, wired and Bluetooth.
 
@@ -59,3 +65,13 @@ IF IT SAYS THE MOUSE WASN'T FOUND
 A read-only check (never changes a setting) from a terminal, from this folder:
 
 "./SM809 Control" --check
+
+If the app says "This mouse isn't supported yet", or nothing works, run this
+from the same folder. It only reads, never changes anything, and prints the
+dongle's ID and technical details. Send the output to the author:
+
+"./SM809 Control" --dump
+(add a file name to also save it:  "./SM809 Control" --dump dump.txt)
+
+If it says it could not open the device, the permission command in SETUP
+hasn't been run yet, or the dongle needs unplugging and replugging.

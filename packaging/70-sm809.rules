@@ -1,6 +1,8 @@
-# SM809 Control — access for the SOLAKAKA SM809 Pro 2.4G dongle (USB 04F3:809F).
+# SM809 Control — access for the SOLAKAKA SM809 Pro 2.4G dongle.
+# Covers exactly two USB IDs and nothing else: 04F3:809F and 04F3:026F.
 # Lets the logged-in user talk to the mouse without running the app as root.
 # After installing, reload udev and, if needed, unplug and replug the dongle:
 #   sudo cp 70-sm809.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="809f", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="04f3", ATTRS{idProduct}=="026f", MODE="0660", TAG+="uaccess"

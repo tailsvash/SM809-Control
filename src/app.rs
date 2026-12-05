@@ -56,6 +56,9 @@ pub struct App {
     pending: Option<Pending>,
     status: Option<Status>,
     status_err: Option<String>,
+    detected: Option<crate::device::Detected>,
+    /// the safety gate refused this mouse
+    unsupported: bool,
     status_at: Option<Instant>,
     toast: Option<(String, bool, Instant)>,
     // editors
@@ -112,6 +115,8 @@ impl App {
             pending: None,
             status: None,
             status_err: None,
+            detected: None,
+            unsupported: false,
             status_at: None,
             toast: None,
             light_edit: on.lighting,
@@ -155,7 +160,19 @@ impl App {
     }
 
     fn can_write(&self) -> bool {
-        !self.busy && self.games.is_empty() && self.settings.accepted_first_run
+        !self.busy && self.games.is_empty() && self.settings.accepted_first_run && self.write_allowed()
+    }
+
+    /// Dongles other than the tested 809F stay locked until the safety gate has passed
+    /// (matching report list + a sane status read). The worker enforces this too.
+    fn write_allowed(&self) -> bool {
+        if self.unsupported {
+            return false;
+        }
+        match &self.detected {
+            Some(d) => d.known || d.verified,
+            None => true,
+        }
     }
 
     fn write(&mut self, req: Request, after: MouseSetup, all_groups: bool) {
@@ -171,14 +188,19 @@ impl App {
         while let Ok(r) = self.worker.rx.try_recv() {
             self.busy = false;
             match r {
-                Reply::Status(Ok(s)) => {
-                    self.status = Some(s);
-                    self.status_err = None;
-                    self.status_at = Some(Instant::now());
-                }
-                Reply::Status(Err(e)) => {
-                    self.status = None;
-                    self.status_err = Some(e);
+                Reply::Status { detected, unsupported, result } => {
+                    self.detected = detected;
+                    self.unsupported = unsupported;
+                    match result {
+                        Ok(s) => {
+                            self.status = Some(s);
+                            self.status_err = None;
+                        }
+                        Err(e) => {
+                            self.status = None;
+                            self.status_err = Some(e);
+                        }
+                    }
                     self.status_at = Some(Instant::now());
                 }
                 Reply::Done { what, result } => {
@@ -324,6 +346,7 @@ impl eframe::App for App {
                     ui.label(RichText::new("Control").size(22.0).strong());
                     ui.add_space(12.0);
                     let (txt, col) = match (&self.status, &self.status_err) {
+                        _ if self.unsupported => ("Unsupported mouse".to_string(), BAD),
                         (Some(s), _) if s.link == 1 => ("Connected (2.4G)".to_string(), OK),
                         (Some(_), _) => ("Dongle found, mouse asleep".to_string(), WARN),
                         (None, Some(_)) => ("Not connected".to_string(), BAD),
@@ -433,10 +456,32 @@ impl App {
         ui.add_space(6.0);
         if let Some(e) = self.status_err.clone() {
             card(ui, |ui| {
-                ui.label(RichText::new("Mouse not found").strong().color(BAD));
-                ui.label(e);
-                ui.label(RichText::new("Plug in the 2.4G dongle, switch the mouse to 2.4G, move it to wake it, then press Refresh.").color(MUTED));
+                if self.unsupported {
+                    ui.label(RichText::new("This mouse isn't supported yet").strong().color(BAD));
+                    ui.label(e);
+                    ui.label(RichText::new("Every setting is switched off for this mouse. To help add support, run the app once with --dump (see the README) and send the text it prints.").color(MUTED));
+                } else {
+                    ui.label(RichText::new("Mouse not found").strong().color(BAD));
+                    ui.label(e);
+                    ui.label(RichText::new("Plug in the 2.4G dongle, switch the mouse to 2.4G, move it to wake it, then press Refresh.").color(MUTED));
+                }
             });
+        }
+        if let Some(d) = &self.detected {
+            let (note, col) = if d.known {
+                ("tested SM809 Pro dongle", OK)
+            } else if d.verified {
+                ("not tested by the author; matched the SM809 Pro report list and status, settings enabled", OK)
+            } else if self.unsupported {
+                ("failed the safety check, settings off", BAD)
+            } else {
+                ("not tested by the author; settings stay off until the safety check passes", WARN)
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("USB ID {}", d.id_text())).strong());
+                ui.label(RichText::new(note).color(col));
+            });
+            ui.add_space(4.0);
         }
         if let Some(s) = self.status {
             ui.horizontal_wrapped(|ui| {

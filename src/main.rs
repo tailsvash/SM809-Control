@@ -4,6 +4,7 @@
 mod app;
 mod bg;
 mod device;
+mod gate;
 mod guard;
 mod proto;
 mod store;
@@ -21,12 +22,23 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|a| a == "--check").unwrap_or(false) {
         let text = match device::check_status() {
-            Ok(s) => format!("OK {:?}\n", s),
+            Ok((d, s)) => format!("OK {} {:?}\n", d.id_text(), s),
             Err(e) => format!("ERROR {e}\n"),
         };
         print!("{text}");
         if let Some(out) = args.get(2) {
             let _ = std::fs::write(out, &text);
+        }
+        return Ok(());
+    }
+    // Read-only diagnostic: `sm809-control --dump [file]`. On Windows the app has no
+    // console window, so without a file name it saves SM809-dump.txt in the current folder.
+    if args.get(1).map(|a| a == "--dump").unwrap_or(false) {
+        let text = device::dump();
+        let out = args.get(2).cloned().or_else(|| if cfg!(windows) { Some("SM809-dump.txt".to_string()) } else { None });
+        print!("{text}");
+        if let Some(path) = out {
+            let _ = std::fs::write(path, &text);
         }
         return Ok(());
     }

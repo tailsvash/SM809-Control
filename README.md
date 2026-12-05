@@ -6,7 +6,7 @@ Open-source control app for the **SOLAKAKA SM809 Pro** mouse. It replaces the on
 
 ![Status page](docs/screenshots/status.png)
 
-## Features (v0.2.0)
+## Features (v0.2.1)
 
 - **Status**: connection, battery, current DPI stage, polling rate, lighting mode and sensor, read live from the mouse.
 - **DPI**: 1 to 8 stages, the DPI of each stage (100 to 24000 in steps of 100) and each stage's color.
@@ -42,12 +42,39 @@ Open-source control app for the **SOLAKAKA SM809 Pro** mouse. It replaces the on
 4. Unplug the 2.4G dongle and plug it back in.
 5. Run the `SM809 Control` file in that folder. To add a desktop or app-menu icon, open `SM809 Control.desktop`, replace `/path/to/SM809 Control` on the Exec and Icon lines with your folder, then copy the file to your Desktop and to `~/.local/share/applications`.
 
-The rule covers only the SM809 Pro dongle (`04F3:809F`). Settings are stored in `~/.config/SM809 Control`. Tested on Nobara (Fedora-based); it should work on other distros that use hidraw and udev.
+The rule covers only the two supported dongle IDs (`04F3:809F` and `04F3:026F`, see below). If you already installed the rule from v0.2.0 and your dongle is `809F`, you don't need to redo it; if your dongle is `026F`, run the command above with the new rule file. Settings are stored in `~/.config/SM809 Control`. Tested on Nobara (Fedora-based); it should work on other distros that use hidraw and udev.
+
+## Supported dongles
+
+| USB ID | Status |
+|---|---|
+| `04F3:809F` | Tested by the author on a real SM809 Pro. |
+| `04F3:026F` | Reported by another owner (shows up as "2.4G_Wireless_mouse" on Linux). **Not tested by the author**, so the app checks it first, see below. |
+
+To see your dongle's ID: on Linux run `lsusb | grep 04f3`; on Windows open Device Manager, open the dongle's Properties, Details tab, Hardware Ids.
+
+### The safety check for `026F`
+
+The app never writes to a dongle it hasn't verified. For `026F`, before anything is enabled it:
+
+1. Reads the dongle's own list of USB messages (its "HID report descriptor") and compares it with the SM809 Pro's: the same private vendor channel (usage page `0x0A`) with a 31-byte status message (report 4), 31-byte request and command messages (reports 5 and 6), the same extra messages (`0xBC` 7 bytes, `0xBD` to `0xBF` 135 bytes each), and the same overall sizes (largest settings message 136 bytes including its id, status message 32 bytes).
+2. Does a read-only status request and checks that the answer looks like an SM809 Pro: connection 0 or 1, battery 0 to 100, a known polling rate and lighting mode, a DPI stage 1 to 8, and the PixArt 3311 sensor (the DPI numbers the app sends are made for that sensor).
+
+If anything differs, the Status page says **"This mouse isn't supported yet"**, every Apply button stays off, and nothing is written. If both checks pass, the Status page shows the detected USB ID and the settings turn on. If the mouse is asleep, move it and press Refresh. This check is in the code at `src/gate.rs`, with tests.
+
+### Something not working? Send a diagnostic
+
+Run the app once from a terminal with `--dump`. It only reads, it never changes a setting, and it prints the dongle's ID, its USB interfaces, the raw report list and the status answer so the author can see what is different:
+
+- Linux: `"./SM809 Control" --dump` (add a file name to also save it: `"./SM809 Control" --dump dump.txt`)
+- Windows: `SM809-Control.exe --dump` saves `SM809-dump.txt` in the folder your terminal is in.
+
+If Linux says it could not open the device, the permission rule in the Linux section isn't installed yet.
 
 ## Safety
 
 - **Configure, then close.** No background service, no tray icon, no driver. Settings are stored on the mouse itself, so the app doesn't need to be open while you play.
-- **Talks only to the SM809 Pro 2.4G dongle (USB `04F3:809F`).** Every other device is ignored.
+- **Talks only to the SM809 Pro 2.4G dongle (USB `04F3:809F`, or `04F3:026F` after the safety check above).** Every other device is ignored.
 - Never reads or touches games, game files or other programs. **Never writes firmware.**
 - Refuses to apply settings while Easy Anti-Cheat, BattlEye, League of Legends or VALORANT is running, including if those are launched through Proton or Wine on Linux.
 - **No rapid-fire / auto-fire** actions are offered, and profiles that contain them are rejected.
@@ -61,7 +88,7 @@ The rule covers only the SM809 Pro dongle (`04F3:809F`). Settings are stored in 
 
 ## Roadmap
 
-- Wired (`04F3:809E`) and Bluetooth modes
+- Wired and Bluetooth modes (other USB IDs will be added only after someone sends a `--dump` and it is checked)
 - Polling rate, sleep timer and sensor options (each tested on a real mouse first)
 - On-mouse macros (no rapid-fire)
 - Optional desktop scripts. On Windows they will stay off while Riot Vanguard is installed, on purpose.
@@ -78,7 +105,7 @@ rustup target add x86_64-pc-windows-gnu    # plus the mingw-w64 gcc toolchain
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-Code layout: `src/proto.rs` (command format), `src/device.rs` (USB HID access), `src/app.rs` (window), `src/bg.rs` (background pictures and GIFs), `src/store.rs` (saved settings and profiles), `src/guard.rs` (game / anti-cheat check).
+Code layout: `src/proto.rs` (command format), `src/gate.rs` (the safety check for untested dongles), `src/device.rs` (USB HID access), `src/app.rs` (window), `src/bg.rs` (background pictures and GIFs), `src/store.rs` (saved settings and profiles), `src/guard.rs` (game / anti-cheat check).
 
 The command format was worked out from scratch by watching the official web driver and testing on a real SM809 Pro. No code from other projects is included.
 

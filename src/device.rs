@@ -1,6 +1,9 @@
 //! Talks to the mouse on a worker thread so the window never freezes.
-//! Only ever opens devices with VID 04F3 / PID 809F (the SM809 2.4G dongle).
+//! Only ever opens devices with VID 04F3 and a PID listed in `proto::SUPPORTED`.
+//! 809F is the dongle we tested; any other listed ID must pass the safety gate
+//! (see gate.rs) and return a sane status before a single write is allowed.
 
+use crate::gate;
 use crate::proto::{self, Code, Dpi, Lighting, Status};
 use hidapi::{HidApi, HidDevice};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -18,8 +21,30 @@ pub enum Request {
     ApplyAll { lighting: Lighting, dpi: Dpi, buttons: Box<[Code; 18]> },
 }
 
+/// Which dongle was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detected {
+    pub pid: u16,
+    pub product: String,
+    /// true = the dongle we tested ourselves (809F)
+    pub known: bool,
+    /// true = passed the descriptor check and a sane status read, writes allowed
+    pub verified: bool,
+}
+
+impl Detected {
+    pub fn id_text(&self) -> String {
+        format!("{:04X}:{:04X}", proto::VID, self.pid)
+    }
+}
+
 pub enum Reply {
-    Status(Result<Status, String>),
+    Status {
+        detected: Option<Detected>,
+        /// the gate said no: this mouse is not supported, nothing was written
+        unsupported: bool,
+        result: Result<Status, String>,
+    },
     Done { what: String, result: Result<(), String> },
 }
 
@@ -51,8 +76,133 @@ impl Worker {
 }
 
 /// One-off read-only status check (used by `--check`).
-pub fn check_status() -> Result<Status, String> {
-    Conn::new().read_status()
+pub fn check_status() -> Result<(Detected, Status), String> {
+    let mut c = Conn::new();
+    let r = c.read_status();
+    match (c.detected.clone(), r) {
+        (Some(d), Ok(s)) => Ok((d, s)),
+        (_, Err(e)) => Err(e),
+        (None, Ok(_)) => Err("no mouse info".into()),
+    }
+}
+
+fn read_descriptor(dev: &HidDevice) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; 4096];
+    let n = dev.get_report_descriptor(&mut buf).map_err(|e| format!("could not read the mouse's report list: {e}"))?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+
+fn refusal(why: &str) -> String {
+    format!("This mouse isn't supported yet. Nothing was written to it. (It differs from the SM809 Pro: {why}.)")
+}
+
+struct Opened {
+    detected: Detected,
+    feat: HidDevice,
+    input: HidDevice,
+}
+
+struct Fail {
+    msg: String,
+    unsupported: bool,
+    detected: Option<Detected>,
+}
+
+impl Fail {
+    fn plain(msg: String, detected: Option<Detected>) -> Self {
+        Fail { msg, unsupported: false, detected }
+    }
+    fn refused(why: &str, detected: Option<Detected>) -> Self {
+        Fail { msg: refusal(why), unsupported: true, detected }
+    }
+}
+
+/// Find the dongle and open its settings and status channels. For any ID other
+/// than the tested 809F, the report descriptor must match first (gate.rs).
+fn locate(api: &mut HidApi) -> Result<Opened, Fail> {
+    api.refresh_devices().map_err(|e| Fail::plain(format!("Could not list USB devices: {e}"), None))?;
+    // Hard lock: only IDs in proto::SUPPORTED, in that order of preference.
+    let mut found: Option<(u16, bool)> = None;
+    for (pid, known) in proto::SUPPORTED {
+        if api.device_list().any(|d| d.vendor_id() == proto::VID && d.product_id() == *pid) {
+            found = Some((*pid, *known));
+            break;
+        }
+    }
+    let (pid, known) = found.ok_or_else(|| {
+        Fail::plain("SM809 not found. Is the 2.4G dongle plugged in and the mouse switched to 2.4G?".into(), None)
+    })?;
+    let product = api
+        .device_list()
+        .find(|d| d.vendor_id() == proto::VID && d.product_id() == pid)
+        .and_then(|d| d.product_string().map(|s| s.to_string()))
+        .unwrap_or_default();
+    let detected = Detected { pid, product, known, verified: known };
+    let det = Some(detected.clone());
+
+    // Windows: one device path per collection (COL04 status, COL05 features).
+    // Linux: one hidraw node per USB interface carries every collection.
+    let mut feat_path = None;
+    let mut input_path = None;
+    let mut nodes: Vec<std::ffi::CString> = Vec::new();
+    for d in api.device_list() {
+        if d.vendor_id() != proto::VID || d.product_id() != pid {
+            continue;
+        }
+        let path = d.path().to_string_lossy().to_lowercase();
+        if path.contains("col05") && d.interface_number() == 1 {
+            feat_path = Some(d.path().to_owned());
+        } else if path.contains("col04") && d.interface_number() == 1 {
+            input_path = Some(d.path().to_owned());
+        } else if !path.contains("col0") && (d.interface_number() == 1 || (!known && !cfg!(windows))) {
+            // Linux hidraw node. The tested dongle is always interface 1; for an
+            // untested ID we look at every node and let the descriptor check choose.
+            nodes.push(d.path().to_owned());
+        }
+    }
+
+    let open_err = |e: hidapi::HidError, what: &str| format!("Could not open the mouse {what} channel: {e}");
+    if let (Some(f), Some(i)) = (feat_path, input_path) {
+        let feat = api.open_path(&f).map_err(|e| Fail::plain(open_err(e, "settings"), det.clone()))?;
+        let input = api.open_path(&i).map_err(|e| Fail::plain(open_err(e, "status"), det.clone()))?;
+        if !known {
+            let verdict = read_descriptor(&feat)
+                .and_then(|a| read_descriptor(&input).map(|b| vec![a, b]))
+                .and_then(|d| gate::check(&d).map(|_| ()));
+            if let Err(why) = verdict {
+                return Err(Fail::refused(&why, det));
+            }
+        }
+        return Ok(Opened { detected, feat, input });
+    }
+    if nodes.is_empty() {
+        return Err(Fail::refused("the dongle does not have the same control channels as an SM809 Pro", det));
+    }
+    let mut first_why: Option<String> = None;
+    let mut open_problem: Option<String> = None;
+    for p in &nodes {
+        let dev = match api.open_path(p) {
+            Ok(d) => d,
+            Err(e) => {
+                open_problem.get_or_insert(open_err(e, "settings"));
+                continue;
+            }
+        };
+        if !known {
+            if let Err(why) = read_descriptor(&dev).and_then(|d| gate::check(&[d]).map(|_| ())) {
+                first_why.get_or_insert(why);
+                continue;
+            }
+        }
+        let input = api.open_path(p).map_err(|e| Fail::plain(open_err(e, "status"), det.clone()))?;
+        return Ok(Opened { detected, feat: dev, input });
+    }
+    if let Some(why) = first_why {
+        return Err(Fail::refused(&why, det));
+    }
+    Err(Fail::plain(open_problem.unwrap_or_else(|| "Could not open the mouse.".into()), det))
 }
 
 struct Conn {
@@ -62,11 +212,16 @@ struct Conn {
     /// input collection (COL04 on Windows); on Linux the same node as feat
     input: Option<HidDevice>,
     seq: u8,
+    detected: Option<Detected>,
+    /// the gate (or a sane-status check) refused this mouse
+    unsupported: bool,
+    /// writes are allowed: always for 809F, only after descriptor match + sane status for others
+    unlocked: bool,
 }
 
 impl Conn {
     fn new() -> Self {
-        Self { api: None, feat: None, input: None, seq: 30 }
+        Self { api: None, feat: None, input: None, seq: 30, detected: None, unsupported: false, unlocked: false }
     }
 
     fn next_seq(&mut self) -> u8 {
@@ -78,56 +233,63 @@ impl Conn {
         if self.feat.is_some() {
             return Ok(());
         }
+        self.detected = None;
+        self.unsupported = false;
+        self.unlocked = false;
         if self.api.is_none() {
             self.api = Some(HidApi::new().map_err(|e| format!("HID system not available: {e}"))?);
         }
         let api = self.api.as_mut().unwrap();
-        api.refresh_devices().map_err(|e| format!("Could not list USB devices: {e}"))?;
-        let mut feat_path = None;
-        let mut input_path = None;
-        let mut fallback = None;
-        for d in api.device_list() {
-            // Hard lock: this app talks to the SM809 dongle and nothing else.
-            if d.vendor_id() != proto::VID || d.product_id() != proto::PID_DONGLE {
-                continue;
+        match locate(api) {
+            Ok(o) => {
+                self.unlocked = o.detected.known;
+                self.detected = Some(o.detected);
+                self.feat = Some(o.feat);
+                self.input = Some(o.input);
+                Ok(())
             }
-            if d.interface_number() != 1 {
-                continue;
-            }
-            let path = d.path().to_string_lossy().to_lowercase();
-            if path.contains("col05") {
-                feat_path = Some(d.path().to_owned());
-            } else if path.contains("col04") {
-                input_path = Some(d.path().to_owned());
-            } else if !path.contains("col0") {
-                // Linux hidraw: one node carries every collection
-                fallback = Some(d.path().to_owned());
+            Err(f) => {
+                self.detected = f.detected;
+                self.unsupported = f.unsupported;
+                Err(f.msg)
             }
         }
-        let (fp, ip) = match (feat_path, input_path, fallback) {
-            (Some(f), Some(i), _) => (f, i),
-            (_, _, Some(f)) => (f.clone(), f),
-            _ => {
-                return Err("SM809 not found. Is the 2.4G dongle plugged in and the mouse switched to 2.4G?".into());
-            }
-        };
-        let feat = api.open_path(&fp).map_err(|e| format!("Could not open the mouse settings channel: {e}"))?;
-        let input = if ip == fp {
-            api.open_path(&ip).map_err(|e| format!("Could not open the mouse status channel: {e}"))?
-        } else {
-            api.open_path(&ip).map_err(|e| format!("Could not open the mouse status channel: {e}"))?
-        };
-        self.feat = Some(feat);
-        self.input = Some(input);
-        Ok(())
+    }
+
+    /// The gate said no after the status read. Close everything and build the message.
+    fn refuse(&mut self, why: String) -> String {
+        self.unsupported = true;
+        self.close();
+        refusal(&why)
     }
 
     fn close(&mut self) {
         self.feat = None;
         self.input = None;
+        self.unlocked = false;
     }
 
     fn read_status(&mut self) -> Result<Status, String> {
+        let s = self.read_status_raw()?;
+        if let Some(d) = self.detected.clone() {
+            if !d.known {
+                if let Err(why) = proto::status_is_sane(&s) {
+                    if s.link == 0 {
+                        // A sleeping mouse may report empty values; that is not a verdict on the hardware.
+                        self.close();
+                        return Err("The dongle is there, but the mouse looks asleep. Move it and press Refresh. Changes stay switched off until a real status is read.".into());
+                    }
+                    self.close();
+                    return Err(self.refuse(format!("its status answer does not look right: {why}")));
+                }
+                self.unlocked = true;
+                self.detected = Some(Detected { verified: true, ..d });
+            }
+        }
+        Ok(s)
+    }
+
+    fn read_status_raw(&mut self) -> Result<Status, String> {
         self.open()?;
         let input = self.input.as_ref().unwrap();
         // throw away any old queued status reports
@@ -162,6 +324,10 @@ impl Conn {
     /// Send one command and wait for the "got it" answer, up to 3 tries.
     fn send(&mut self, payload: Vec<u8>) -> Result<(), String> {
         self.open()?;
+        // Last line of defence: never write unless the mouse is verified.
+        if !self.unlocked {
+            return Err("Blocked: this mouse has not been verified as an SM809 Pro yet, so nothing is written to it.".into());
+        }
         let report = proto::build_report(&payload);
         let feat = self.feat.as_ref().unwrap();
         let mut last_err = String::from("The mouse did not confirm the change.");
@@ -229,7 +395,7 @@ impl Conn {
                 if r.is_err() {
                     self.close();
                 }
-                return Reply::Status(r);
+                return Reply::Status { detected: self.detected.clone(), unsupported: self.unsupported, result: r };
             }
             Request::SetLighting(l) => ("Lighting", self.set_lighting(&l)),
             Request::SetDpiColors(d) => ("DPI colors", self.set_dpi_colors(&d)),
@@ -257,4 +423,80 @@ impl Conn {
         }
         Reply::Done { what: out.0.to_string(), result: out.1 }
     }
+}
+
+/// Read-only report for `--dump`: what the USB system shows for the supported IDs,
+/// each interface's report list, and the result of the same safety gate and
+/// status read the app uses. Writes nothing.
+pub fn dump() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "SM809 Control {} diagnostic (read-only)", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(out, "System: {} {}", std::env::consts::OS, std::env::consts::ARCH);
+    let supported: Vec<String> = proto::SUPPORTED.iter().map(|(p, _)| format!("{:04X}:{:04X}", proto::VID, p)).collect();
+    let _ = writeln!(out, "App supports: {}", supported.join(", "));
+    let mut api = match HidApi::new() {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = writeln!(out, "HID system not available: {e}");
+            return out;
+        }
+    };
+    let _ = api.refresh_devices();
+    let mut other: Vec<u16> = Vec::new();
+    let mut n = 0;
+    for d in api.device_list() {
+        if d.vendor_id() != proto::VID {
+            continue;
+        }
+        if !proto::SUPPORTED.iter().any(|(p, _)| *p == d.product_id()) {
+            if !other.contains(&d.product_id()) {
+                other.push(d.product_id());
+            }
+            continue;
+        }
+        n += 1;
+        let _ = writeln!(out, "\n== Device {n} ==");
+        let _ = writeln!(out, "ID: {:04X}:{:04X}", d.vendor_id(), d.product_id());
+        let _ = writeln!(out, "Name: {}", d.product_string().unwrap_or("?"));
+        let _ = writeln!(out, "Interface: {}", d.interface_number());
+        let _ = writeln!(out, "Usage page/usage: 0x{:04X}/0x{:04X}", d.usage_page(), d.usage());
+        let _ = writeln!(out, "Path: {}", d.path().to_string_lossy());
+        match api.open_path(d.path()) {
+            Ok(dev) => match read_descriptor(&dev) {
+                Ok(desc) => {
+                    let _ = writeln!(out, "Report descriptor ({} bytes):\n{}Reports:\n{}", desc.len(), gate::hex_dump(&desc), gate::summary(&desc));
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "Report descriptor: {e}");
+                }
+            },
+            Err(e) => {
+                let _ = writeln!(out, "Could not open this interface to read its report list: {e}");
+                if cfg!(target_os = "linux") {
+                    let _ = writeln!(out, "(On Linux this usually means the udev rule is not installed yet. See the README.)");
+                }
+            }
+        }
+    }
+    if n == 0 {
+        let _ = writeln!(out, "\nNo supported dongle found.");
+    }
+    if !other.is_empty() {
+        let ids: Vec<String> = other.iter().map(|p| format!("{:04X}:{:04X}", proto::VID, p)).collect();
+        let _ = writeln!(out, "\nOther devices from the same maker, ignored by this app: {}", ids.join(", "));
+    }
+    let _ = writeln!(out, "\n== Safety gate and status read (read-only) ==");
+    match check_status() {
+        Ok((d, s)) => {
+            let _ = writeln!(out, "Detected: {} ({}), {}", d.id_text(), d.product, if d.known { "tested dongle" } else { "passed the safety gate" });
+            let _ = writeln!(out, "Status: OK {:?}", s);
+            let _ = writeln!(out, "Sane values: {:?}", proto::status_is_sane(&s));
+        }
+        Err(e) => {
+            let _ = writeln!(out, "Result: {e}");
+        }
+    }
+    let _ = writeln!(out, "\nNothing was written to the mouse.");
+    out
 }

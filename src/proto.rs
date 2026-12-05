@@ -10,7 +10,15 @@
 use serde::{Deserialize, Serialize};
 
 pub const VID: u16 = 0x04F3;
+/// The SM809 Pro 2.4G dongle we developed and tested on.
 pub const PID_DONGLE: u16 = 0x809F;
+/// A second dongle ID reported by another owner's SM809 (Linux: "2.4G_Wireless_mouse").
+/// Not trusted automatically: it must pass the safety gate in gate.rs first.
+pub const PID_DONGLE_ALT: u16 = 0x026F;
+
+/// Every USB ID the app will ever talk to. `true` = hardware we tested ourselves;
+/// `false` = must pass the safety gate (descriptor match + sane status) before any write.
+pub const SUPPORTED: &[(u16, bool)] = &[(PID_DONGLE, true), (PID_DONGLE_ALT, false)];
 pub const FEATURE_LEN: usize = 136;
 
 pub const CMD_BUTTONS: u8 = 1;
@@ -323,6 +331,35 @@ pub fn rate_hz(code: u8) -> Option<u32> {
     }
 }
 
+/// Does a status answer look like a real SM809 Pro? Used as the last step of the
+/// safety gate for any dongle ID we have not tested ourselves. Nothing is written
+/// until this passes. The sensor must be the PixArt 3311 (0x11) because the DPI
+/// numbers we send are encoded for that sensor.
+pub fn status_is_sane(s: &Status) -> Result<(), String> {
+    if s.link > 1 {
+        return Err(format!("connection value {} is not 0 or 1", s.link));
+    }
+    if s.battery > 100 {
+        return Err(format!("battery value {} is above 100", s.battery));
+    }
+    if s.battery_status > 2 {
+        return Err(format!("battery state {} is not known", s.battery_status));
+    }
+    if s.dpi_stage > 7 {
+        return Err(format!("DPI stage {} is out of range", s.dpi_stage));
+    }
+    if rate_hz(s.rate).is_none() || rate_hz(s.max_rate).is_none() {
+        return Err(format!("polling rate codes {}/{} are not known", s.rate, s.max_rate));
+    }
+    if !LIGHT_MODES.iter().any(|(n, _)| *n == s.light_mode) {
+        return Err(format!("lighting mode {} is not known", s.light_mode));
+    }
+    if s.sensor != 0x11 {
+        return Err(format!("sensor code 0x{:02X} is not the PixArt 3311 this app is built for", s.sensor));
+    }
+    Ok(())
+}
+
 pub fn sensor_name(s: u8) -> String {
     match s {
         0x11 => "PixArt 3311".into(),
@@ -336,6 +373,25 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn sane_status_gate() {
+        let base = parse_status(&[4, 1, 0, 1, 100, 0, 5, 0, 1, 0x11]).unwrap();
+        assert!(status_is_sane(&base).is_ok());
+        let mut s = base; s.battery = 101; assert!(status_is_sane(&s).is_err());
+        let mut s = base; s.link = 2; assert!(status_is_sane(&s).is_err());
+        let mut s = base; s.rate = 99; assert!(status_is_sane(&s).is_err());
+        let mut s = base; s.light_mode = 9; assert!(status_is_sane(&s).is_err());
+        let mut s = base; s.sensor = 0x20; assert!(status_is_sane(&s).is_err());
+        let mut s = base; s.dpi_stage = 8; assert!(status_is_sane(&s).is_err());
+    }
+
+    #[test]
+    fn only_two_ids_supported() {
+        assert_eq!(SUPPORTED.len(), 2);
+        assert!(SUPPORTED.iter().any(|(p, known)| *p == 0x809F && *known));
+        assert!(SUPPORTED.iter().any(|(p, known)| *p == 0x026F && !*known));
     }
 
     #[test]
