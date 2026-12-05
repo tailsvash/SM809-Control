@@ -2,7 +2,7 @@ use crate::bg::Background;
 use crate::device::{Reply, Request, Worker};
 use crate::proto::{self, Code, Dpi, Lighting, Status};
 use crate::store::{self, MouseSetup, Settings};
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, TextureOptions};
 use std::time::{Duration, Instant};
 
 const ACCENT: Color32 = Color32::from_rgb(0xE0, 0x3C, 0x5A);
@@ -79,11 +79,13 @@ pub struct App {
     games_checked: Option<Instant>,
     vanguard: bool,
     first_run_ack: bool,
+    logo: TextureHandle,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         style(&cc.egui_ctx);
+        let logo = load_logo(&cc.egui_ctx);
         let settings = store::load_settings();
         let worker = Worker::start(cc.egui_ctx.clone());
         let mut bg = None;
@@ -128,6 +130,7 @@ impl App {
             games_checked: None,
             vanguard: guard::vanguard_running(),
             first_run_ack: false,
+            logo,
             settings,
         };
         app.worker.send(Request::ReadStatus);
@@ -315,6 +318,8 @@ impl eframe::App for App {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.add(egui::Image::from_texture(&self.logo).fit_to_exact_size(egui::vec2(32.0, 32.0)));
+                    ui.add_space(6.0);
                     ui.label(RichText::new("SM809").size(22.0).strong().color(ACCENT));
                     ui.label(RichText::new("Control").size(22.0).strong());
                     ui.add_space(12.0);
@@ -865,6 +870,18 @@ impl App {
                 open_folder(&store::data_dir());
             }
         });
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::from_texture(&self.logo).fit_to_exact_size(egui::vec2(72.0, 72.0)));
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("About SM809 Control").strong());
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(RichText::new("Open-source settings app for the SOLAKAKA SM809 Pro mouse. Not affiliated with SOLAKAKA.").color(MUTED));
+                });
+            });
+        });
     }
 
     fn set_background(&mut self, ctx: &egui::Context, src: &std::path::Path) {
@@ -892,7 +909,11 @@ impl App {
         if !self.settings.accepted_first_run {
             egui::Modal::new(egui::Id::unique("first_run")).show(ctx, |ui| {
                 ui.set_width(520.0);
-                ui.heading("Welcome to SM809 Control");
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::from_texture(&self.logo).fit_to_exact_size(egui::vec2(56.0, 56.0)));
+                    ui.add_space(8.0);
+                    ui.heading("Welcome to SM809 Control");
+                });
                 ui.add_space(4.0);
                 ui.label("Before you start:");
                 ui.label("• The mouse can't tell the app its DPI values, colors or button map. The app keeps its own copy of everything it writes.");
@@ -984,6 +1005,18 @@ impl App {
 }
 
 use crate::guard;
+
+fn load_logo(ctx: &egui::Context) -> TextureHandle {
+    let img = image::load_from_memory(include_bytes!("../assets/icon-256.png"))
+        .expect("app icon")
+        .to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    ctx.load_texture(
+        "app-logo",
+        ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+        TextureOptions::LINEAR,
+    )
+}
 
 fn open_folder(p: &std::path::Path) {
     #[cfg(windows)]

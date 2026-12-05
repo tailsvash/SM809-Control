@@ -1,5 +1,7 @@
 # SM809 Control
 
+<img src="assets/icon.png" width="128" height="128" alt="SM809 Control icon: an armored mouse with a gold halo and a red saw-blade sword.">
+
 Open-source control app for the **SOLAKAKA SM809 Pro** mouse. It replaces the online web driver with a small offline desktop app. Windows today, Linux next.
 
 ![Status page](docs/screenshots/status.png)

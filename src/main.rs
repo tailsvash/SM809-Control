@@ -9,7 +9,7 @@ mod proto;
 mod store;
 
 fn icon() -> eframe::egui::IconData {
-    let img = image::load_from_memory(include_bytes!("../assets/icon.png"))
+    let img = image::load_from_memory(include_bytes!("../assets/icon-256.png"))
         .map(|i| i.to_rgba8())
         .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
     eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
