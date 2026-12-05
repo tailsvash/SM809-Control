@@ -29,6 +29,20 @@ Open-source control app for the **SOLAKAKA SM809 Pro** mouse. It replaces the on
 
 **SmartScreen:** the app isn't code-signed, so Windows may show "Windows protected your PC" the first time. Click **More info**, then **Run anyway**. This is normal for unsigned apps and has nothing to do with anti-cheat.
 
+## Linux
+
+A Linux build is included in this source tree. It needs a one-time permission rule so a normal user can talk to the mouse (no root needed to run the app):
+
+1. Copy [`packaging/70-sm809.rules`](packaging/70-sm809.rules) to `/etc/udev/rules.d/` and reload udev (this part needs your password once):
+
+   ```sh
+   sudo cp packaging/70-sm809.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
+   ```
+
+2. Unplug the 2.4G dongle and plug it back in, then start SM809 Control.
+
+The rule covers only the SM809 Pro dongle (`04F3:809F`). Settings are stored in `~/.config/SM809 Control`.
+
 ## Safety
 
 - **Configure, then close.** No background service, no tray icon, no driver. Settings are stored on the mouse itself, so the app doesn't need to be open while you play.
@@ -40,7 +54,7 @@ Open-source control app for the **SOLAKAKA SM809 Pro** mouse. It replaces the on
 
 ## Good to know
 
-- The mouse can't report its DPI values, colors or button map back, so the app keeps its own copy of everything it writes (`%APPDATA%\SM809 Control` on Windows, `~/.config/sm809-control` on Linux). Until you change something, it assumes factory settings.
+- The mouse can't report its DPI values, colors or button map back, so the app keeps its own copy of everything it writes (`%APPDATA%\SM809 Control` on Windows, `~/.config/SM809 Control` on Linux). Until you change something, it assumes factory settings.
 - Each Apply rewrites a whole group: all DPI stages, all 8 stage colors, or all 18 buttons.
 - Read-only health check: `SM809-Control.exe --check result.txt` reads the mouse status and writes it to the file. It never changes a setting.
 

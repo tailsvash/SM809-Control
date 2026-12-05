@@ -45,21 +45,25 @@ impl Default for Settings {
     }
 }
 
-/// %APPDATA%\SM809 Control on Windows, ~/.config/sm809-control on Linux.
+/// Folder name under the OS config directory.
+pub const DATA_DIR_NAME: &str = "SM809 Control";
+
+/// %APPDATA%\SM809 Control on Windows, ~/.config/SM809 Control on Linux
+/// (or $XDG_CONFIG_HOME/SM809 Control).
 pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(a) = std::env::var_os("APPDATA") {
-            return PathBuf::from(a).join("SM809 Control");
+            return PathBuf::from(a).join(DATA_DIR_NAME);
         }
     }
     #[cfg(not(windows))]
     {
         if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(x).join("sm809-control");
+            return PathBuf::from(x).join(DATA_DIR_NAME);
         }
         if let Some(h) = std::env::var_os("HOME") {
-            return PathBuf::from(h).join(".config").join("sm809-control");
+            return PathBuf::from(h).join(".config").join(DATA_DIR_NAME);
         }
     }
     PathBuf::from(".").join("SM809 Control data")
@@ -158,4 +162,15 @@ pub fn validate(s: &MouseSetup) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_uses_friendly_name() {
+        let p = data_dir();
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some(DATA_DIR_NAME));
+    }
 }
