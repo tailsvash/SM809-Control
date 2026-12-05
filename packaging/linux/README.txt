@@ -1,0 +1,61 @@
+SM809 Control  -  v0.2.0 (Linux)
+================================
+
+A small settings app for the SOLAKAKA SM809 Pro mouse. It replaces the
+online web driver. No install, no admin rights to run it, nothing running
+in the background: open it, change a setting, press Apply, close it.
+
+Tested on Nobara (Fedora-based). It should work on other Linux distros
+that use hidraw and udev.
+
+SETUP (once)
+1. Extract this folder somewhere you can find.
+2. Linux needs a one-time permission rule so a normal user can talk to
+   the mouse. You never run the app itself as root. Paste this into a
+   terminal, change /path/to/SM809 Control to the folder you extracted,
+   and type your password:
+
+sudo cp "/path/to/SM809 Control/70-sm809.rules" /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
+
+3. Unplug the 2.4G dongle and plug it back in.
+4. Run the "SM809 Control" file in this folder.
+
+That rule only covers this mouse (USB ID 04F3:809F). It does not give
+the app access to any other device.
+
+DESKTOP ICON (optional)
+Open "SM809 Control.desktop" in a text editor. Replace
+/path/to/SM809 Control on the Exec and Icon lines with the folder you
+extracted this into. Copy the file to your Desktop and to
+~/.local/share/applications, then mark it as executable (right-click >
+Properties, or: chmod +x "SM809 Control.desktop").
+
+THE PAGES
+Status, DPI, Lighting, Buttons, Profiles (including Factory Reset), and
+Settings (background picture or animated GIF, darken slider, safety notes).
+
+GOOD TO KNOW
+- The mouse can't tell the app its DPI values, colors or buttons. The app
+  keeps its own copy of everything it writes, in ~/.config/SM809 Control.
+- Until you change something, it assumes factory settings.
+- Each Apply rewrites that whole group (all DPI stages, all colors, or all
+  18 buttons).
+- Settings are stored on the mouse, so you can close the app before gaming.
+- The app refuses to apply settings while Easy Anti-Cheat, BattlEye, League
+  of Legends or VALORANT is running, including if you launch those through
+  Proton or Wine. No rapid-fire, ever.
+- Left click is always locked. Right and middle click need an unlock, and
+  the app asks you to plug in a backup mouse first.
+- It only talks to the SM809 2.4G dongle (04F3:809F).
+- Not in this version yet: polling rate, sleep timer, sensor options,
+  macros, scripts, wired and Bluetooth.
+
+IF IT SAYS THE MOUSE WASN'T FOUND
+1. Make sure the 2.4G dongle is plugged in and the mouse is switched to 2.4G.
+2. Run the permission command above if you haven't already, then unplug and
+   replug the dongle.
+3. Move the mouse to wake it, then press Refresh.
+
+A read-only check (never changes a setting) from a terminal, from this folder:
+
+"./SM809 Control" --check

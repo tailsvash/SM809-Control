@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SM809 Control
+Comment=Settings for the SOLAKAKA SM809 Pro mouse
+Exec="/path/to/SM809 Control/SM809 Control"
+Icon=/path/to/SM809 Control/icon.png
+Terminal=false
+Categories=Settings;HardwareSettings;Utility;
+StartupNotify=true
+StartupWMClass=SM809 Control
